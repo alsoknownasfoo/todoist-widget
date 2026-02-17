@@ -1,0 +1,968 @@
+- type: html
+  source: |
+    <style>
+      :root {
+        --color-priority-1: hsl(0, 70%, 70%);
+        --color-priority-2: hsl(43, 50%, 70%);
+        --color-priority-3: #666;
+      }
+      [data-todoist-widget] {
+        position: relative;
+        isolation: isolate;
+      }
+      /* Dim everything except active task when editing or deleting */
+      [data-todoist-widget].editing-mode .todoist-task-item,
+      [data-todoist-widget].delete-confirming .todoist-task-item,
+      [data-todoist-widget].editing-mode [data-add-task-form],
+      [data-todoist-widget].delete-confirming [data-add-task-form] {
+        opacity: 0.3;
+        pointer-events: none;
+        transition: opacity 0.2s ease-in-out;
+      }
+      /* Keep active task fully visible */
+      [data-todoist-widget].editing-mode .todoist-task-item.editing,
+      [data-todoist-widget].delete-confirming .todoist-task-item:has(.task-delete-confirm.active) {
+        opacity: 1;
+        pointer-events: auto;
+      }
+      .todoist-task-list {
+        position: relative;
+        z-index: 1;
+      }
+      .task-due-date {
+        min-width: 85px;
+        white-space: nowrap;
+        text-align: right;
+        flex-shrink: 0;
+      }
+      .task-content {
+        flex: 1;
+        word-wrap: break-word;
+        overflow-wrap: break-word;
+      }
+      .todoist-task-item input[type="checkbox"] {
+        opacity: 0.2;
+        transition: all 0.2s ease-in-out;
+        width: 18px;
+        height: 18px;
+      }
+      .todoist-task-item:hover input[type="checkbox"] {
+        opacity: 1;
+        transform: scale(1.1);
+      }
+      .todoist-task-item .task-delete-btn {
+        opacity: 0 !important;
+        transition: opacity 0.2s ease;
+      }
+      .todoist-task-item:hover .task-delete-btn {
+        opacity: 0.3 !important;
+      }
+      .todoist-task-item .task-delete-btn:hover {
+        opacity: 1 !important;
+      }
+      .todoist-task-item .task-edit-btn {
+        opacity: 0 !important;
+        transition: opacity 0.2s ease;
+      }
+      .todoist-task-item:hover .task-edit-btn {
+        opacity: 0.3 !important;
+      }
+      .todoist-task-item .task-edit-btn:hover {
+        opacity: 1 !important;
+      }
+      .todoist-task-item:hover .task-due-date {
+        opacity: 0 !important;
+        transition: opacity 0.2s ease;
+      }
+      .task-delete-confirm {
+        display: flex;
+        justify-content: space-between;
+        gap: 1rem;
+        position: absolute;
+        top: 50%;
+        right: 0.75rem;
+        transform: translateY(-50%);
+        opacity: 0;
+        transition: opacity 0.2s ease-in-out;
+        pointer-events: none;
+      }
+      .task-delete-confirm.active {
+        opacity: 1;
+        pointer-events: auto;
+      }
+      .todoist-task-item:has(.task-delete-confirm.active) {
+        position: relative;
+        z-index: 100;
+      }
+      .task-delete-confirm button {
+        background: transparent;
+        border: none;
+        cursor: pointer;
+        padding: 0.5rem;
+        font-size: 1.2em;
+        opacity: 0.3;
+        transition: opacity 0.2s;
+      }
+      .task-delete-confirm button:hover {
+        opacity: 1;
+      }
+      .task-confirm-cancel {
+        color: var(--color-text-base);
+      }
+      .task-confirm-yes {
+        color: var(--color-text-base);
+      }
+      .todoist-settings-modal {
+        position: fixed;
+        top: 0;
+        left: 0;
+        right: 0;
+        bottom: 0;
+        width: 100vw;
+        height: 100vh;
+        background: rgba(0, 0, 0, 0.5);
+        backdrop-filter: blur(0px);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        z-index: 99999;
+        opacity: 0;
+        visibility: hidden;
+        transition: opacity 0.3s, visibility 0s 0.3s, backdrop-filter 0.3s;
+        margin: 0;
+        padding: 0;
+      }
+      .todoist-settings-modal.visible {
+        opacity: 1;
+        visibility: visible;
+        backdrop-filter: blur(4px);
+        transition-delay: 0s;
+      }
+      .todoist-settings-content {
+        background: var(--color-widget-background);
+        border: 1px solid var(--color-separator);
+        border-radius: 8px;
+        padding: 1.5rem;
+        max-width: 500px;
+        width: 90%;
+        transform: scale(0.95);
+        transition: transform 0.3s;
+      }
+      .todoist-settings-modal.visible .todoist-settings-content {
+        transform: scale(1);
+      }
+      .todoist-settings-content h3 {
+        margin: 0 0 1rem 0;
+        color: var(--color-text-base);
+      }
+      .todoist-settings-content label {
+        display: block;
+        color: var(--color-text-base);
+        margin-bottom: 0.5rem;
+        font-size: 0.9em;
+      }
+      .todoist-settings-content input[type="text"],
+      .todoist-settings-content input[type="password"] {
+        width: 100%;
+        background: var(--color-widget-background);
+        border: 1px solid var(--color-separator);
+        color: var(--color-text-base);
+        padding: 0.5rem;
+        border-radius: 4px;
+        font-family: monospace;
+        font-size: 0.9em;
+        margin-bottom: 1rem;
+        box-sizing: border-box;
+        transition: all 0.2s;
+      }
+      .todoist-settings-content input:focus {
+        outline: none;
+        border-color: var(--color-text-base);
+        box-shadow: 0 0 0 3px rgba(var(--color-text-base-rgb), 0.2);
+      }
+      .todoist-settings-options {
+        display: flex;
+        flex-direction: column;
+        gap: 0.75rem;
+        margin-bottom: 1rem;
+        padding-top: 0.5rem;
+        border-top: 1px solid var(--color-separator);
+      }
+      .todoist-settings-option {
+        display: flex;
+        align-items: center;
+        gap: 0.5rem;
+        cursor: pointer;
+      }
+      .todoist-settings-option input[type="checkbox"] {
+        width: 18px;
+        height: 18px;
+        cursor: pointer;
+        accent-color: var(--color-text-base);
+      }
+      .todoist-settings-option label {
+        cursor: pointer;
+        margin: 0;
+        font-size: 0.95em;
+        user-select: none;
+      }
+      .todoist-settings-actions {
+        display: flex;
+        gap: 0.5rem;
+        justify-content: flex-end;
+      }
+      .todoist-settings-actions button {
+        background: transparent;
+        border: 1px solid var(--color-separator);
+        color: var(--color-text-base);
+        padding: 0.5rem 1rem;
+        border-radius: 4px;
+        cursor: pointer;
+        transition: all 0.2s;
+      }
+      .todoist-settings-actions button:hover {
+        border-color: var(--color-text-base);
+        background: var(--color-separator);
+        transform: translateY(-2px);
+        box-shadow: 0 2px 8px rgba(0,0,0,0.2);
+      }
+      .todoist-settings-actions button.primary {
+        background: var(--color-text-base);
+        color: var(--color-widget-background);
+      }
+      .todoist-settings-actions button.primary:hover {
+        opacity: 0.8;
+      }
+      .task-controls {
+        display: flex;
+        gap: 0.5rem;
+        align-items: center;
+        opacity: 0;
+        visibility: hidden;
+        transition: opacity 0.25s ease-out, visibility 0.25s ease-out;
+      }
+      [data-add-task-form]:hover .task-controls,
+      .task-controls.visible {
+        opacity: 1;
+        visibility: visible;
+      }
+      [data-task-input] {
+        margin-top: 0.25rem;
+        outline: none !important;
+      }
+      [data-task-input]:focus {
+        outline: 1px solid var(--color-separator) !important;
+        outline-offset: 2px;
+      }
+      [data-task-input]::placeholder {
+        opacity: 0;
+        transition: opacity 0.2s;
+      }
+      [data-add-task-form]:hover [data-task-input]::placeholder {
+        opacity: 1;
+      }
+      .task-date-wrapper {
+        position: relative;
+        display: inline-flex;
+        align-items: center;
+      }
+      .task-date-wrapper .mdi-calendar {
+        position: absolute;
+        right: 0.6rem;
+        pointer-events: none;
+        color: var(--color-text-subdue);
+        font-size: 1.1em;
+        opacity: 0.8;
+        transition: all 0.2s;
+      }
+      .task-date-wrapper:hover .mdi-calendar {
+        opacity: 1;
+        transform: scale(1.1);
+      }
+      .task-controls .date-input {
+        background: var(--color-widget-background);
+        border: 1px solid var(--color-separator);
+        color: var(--color-text-base);
+        padding: 0.4rem 2rem 0.4rem 0.6rem;
+        border-radius: 8px;
+        font-size: 0.9em;
+        cursor: pointer;
+        font-family: inherit;
+        transition: all 0.2s;
+        outline: none;
+        min-width: 120px;
+      }
+      .task-controls .date-input:hover {
+        border-color: var(--color-text-base);
+        transform: translateY(-1px);
+      }
+      .custom-calendar {
+        position: fixed;
+        background: var(--color-widget-background);
+        border: 1px solid var(--color-separator);
+        border-radius: 8px;
+        padding: 1rem;
+        box-shadow: 0 4px 12px rgba(0, 0, 0, 0.3);
+        z-index: 10000;
+        min-width: 280px;
+        max-width: 320px;
+        opacity: 0;
+        visibility: hidden;
+        transform: scale(0.98);
+        transition: all 0.2s ease-in-out;
+        pointer-events: none;
+      }
+      .custom-calendar.visible {
+        opacity: 1;
+        visibility: visible;
+        transform: scale(1);
+        pointer-events: auto;
+      }
+      .calendar-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-bottom: 1rem;
+        gap: 0.5rem;
+      }
+      .calendar-header button {
+        background: transparent;
+        border: 1px solid var(--color-separator);
+        color: var(--color-text-base);
+        cursor: pointer;
+        padding: 0.25rem 0.5rem;
+        border-radius: 4px;
+        font-size: 1em;
+        transition: all 0.2s;
+      }
+      .calendar-header button:hover {
+        border-color: var(--color-text-base);
+        background: var(--color-separator);
+        transform: scale(1.05);
+      }
+      .calendar-month-year {
+        flex: 1;
+        text-align: center;
+        font-weight: 500;
+        color: var(--color-text-base);
+      }
+      .calendar-grid {
+        display: grid;
+        grid-template-columns: repeat(7, 1fr);
+        gap: 0.25rem;
+      }
+      .calendar-day-header {
+        text-align: center;
+        font-size: 0.75em;
+        color: var(--color-text-subdue);
+        padding: 0.25rem;
+        font-weight: 500;
+      }
+      .calendar-day {
+        aspect-ratio: 1;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        border-radius: 4px;
+        cursor: pointer;
+        font-size: 0.9em;
+        color: var(--color-text-base);
+        transition: all 0.2s;
+        border: 1px solid transparent;
+      }
+      .calendar-day:hover {
+        background: var(--color-separator);
+        border-color: var(--color-text-base);
+        transform: scale(1.05);
+      }
+      .calendar-day.other-month {
+        color: var(--color-text-subdue);
+        opacity: 0.4;
+      }
+      .calendar-day.today {
+        border-color: var(--color-positive);
+      }
+      .calendar-day.selected {
+        background: var(--color-text-base);
+        color: var(--color-widget-background);
+        transform: scale(1.08);
+      }
+      .calendar-footer {
+        display: flex;
+        gap: 0.5rem;
+        margin-top: 0.75rem;
+        padding-top: 0.75rem;
+        border-top: 1px solid var(--color-separator);
+      }
+      .calendar-footer button {
+        flex: 1;
+        background: transparent;
+        border: 1px solid var(--color-separator);
+        color: var(--color-text-base);
+        cursor: pointer;
+        padding: 0.4rem 0.6rem;
+        border-radius: 4px;
+        font-size: 0.85em;
+        transition: all 0.2s;
+      }
+      .calendar-footer button:hover {
+        border-color: var(--color-text-base);
+        background: var(--color-separator);
+        transform: translateY(-1px);
+      }
+      .task-controls select {
+        background: var(--color-widget-background);
+        border: 1px solid var(--color-separator);
+        color: var(--color-text-base);
+        padding: 0.4rem 0.6rem;
+        border-radius: 8px;
+        font-size: 0.9em;
+        cursor: pointer;
+        outline: none;
+        font-family: inherit;
+        transition: all 0.2s;
+      }
+      .task-controls select:hover {
+        border-color: var(--color-text-base);
+        transform: translateY(-1px);
+      }
+      .task-add-btn {
+        background: transparent;
+        border: 1px solid var(--color-text-base);
+        color: var(--color-text-base);
+        padding: 0 1.5rem 0 1.5rem;
+        border-radius: 8px;
+        font-size: 1.25em;
+        cursor: pointer;
+        transition: all 0.2s;
+        margin: 0 0 0 0.25rem;
+        vertical-align: -0.25rem;
+      }
+      .task-add-btn:hover {
+        background: var(--color-text-base);
+        color: var(--color-widget-background);
+        transform: scale(1.05) translateY(-2px);
+        box-shadow: 0 2px 8px rgba(0,0,0,0.2);
+      }
+      .task-add-btn:disabled {
+        opacity: 0.4;
+        cursor: not-allowed;
+        background: transparent;
+        color: var(--color-text-base);
+      }
+      .task-add-btn .entersymbol {
+        position: relative;
+        top: -0.1em;
+      }
+      [data-add-task-form] .add-sign {
+        width: calc(18px + 0.5rem);
+        height: 18px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        line-height: 18px;
+        margin-top: 0.1rem;
+        color: var(--color-text-subdue);
+        font-size: 1.2em;
+        transform: translateX(-3px);
+      }
+      .task-edit-form button:hover {
+        transform: translateY(-1px);
+        border-color: var(--color-text-base);
+      }
+      .task-edit-form .task-add-btn:hover {
+        background: var(--color-text-base);
+        color: var(--color-widget-background);
+        transform: scale(1.05) translateY(-2px);
+        box-shadow: 0 2px 8px rgba(0,0,0,0.2);
+      }
+      .task-edit-form .task-controls {
+        opacity: 1 !important;
+        visibility: visible !important;
+        transform: translateY(0) !important;
+      }
+      .task-edit-form textarea {
+        white-space: pre-wrap;
+      }
+      .todoist-task-item {
+        border-left-width: 1px;
+        border-left-style: solid;
+        border-left-color: transparent;
+        transition: opacity 0.2s ease-in-out, background-color 0.2s ease-in-out;
+        overflow: hidden;
+      }
+      .todoist-task-item.editing {
+        background-color: rgba(var(--color-text-base-rgb, 255, 255, 255), 0.02);
+        overflow: visible;
+        position: relative;
+        z-index: 100;
+      }
+
+      @keyframes border-fade-to-p1 {
+        0% { border-left-color: var(--current-border-color, transparent); }
+        50% { border-left-color: transparent; }
+        100% { border-left-color: var(--color-priority-1); }
+      }
+      @keyframes border-fade-to-p2 {
+        0% { border-left-color: var(--current-border-color, transparent); }
+        50% { border-left-color: transparent; }
+        100% { border-left-color: var(--color-priority-2); }
+      }
+      @keyframes border-fade-to-p3 {
+        0% { border-left-color: var(--current-border-color, transparent); }
+        50% { border-left-color: transparent; }
+        100% { border-left-color: var(--color-priority-3); }
+      }
+      @keyframes border-fade-to-none {
+        0% { border-left-color: var(--current-border-color, transparent); }
+        50% { border-left-color: transparent; }
+        100% { border-left-color: transparent; }
+      }
+
+      .todoist-task-item.animating-to-p1 {
+        animation: border-fade-to-p1 0.5s cubic-bezier(0.4, 0.0, 0.2, 1) forwards;
+      }
+      .todoist-task-item.animating-to-p2 {
+        animation: border-fade-to-p2 0.5s cubic-bezier(0.4, 0.0, 0.2, 1) forwards;
+      }
+      .todoist-task-item.animating-to-p3 {
+        animation: border-fade-to-p3 0.5s cubic-bezier(0.4, 0.0, 0.2, 1) forwards;
+      }
+      .todoist-task-item.animating-to-none {
+        animation: border-fade-to-none 0.5s cubic-bezier(0.4, 0.0, 0.2, 1) forwards;
+      }
+      .todoist-task-item:hover {
+        position: relative;
+        z-index: 1;
+        filter: brightness(1.2);
+      }
+      [data-add-task-form]:hover {
+        position: relative;
+        z-index: 1;
+        filter: brightness(1.2);
+      }
+      /* Widget header styles */
+      .widget-type-html.todoist-widget-container {
+        position: relative;
+      }
+      .todoist-widget-container .widget-header {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+      }
+      .todoist-widget-container .widget-content > .todoist-settings-btn {
+        display: none;
+      }
+      .todoist-settings-btn {
+        background: transparent;
+        border: none;
+        cursor: pointer;
+        color: var(--color-text-subdue);
+        padding: 0;
+        width: 20px;
+        height: 20px;
+        font-size: 20px;
+        line-height: 1;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        transition: color 0.2s, opacity 0.2s;
+        flex-shrink: 0;
+        opacity: 0;
+      }
+      .todoist-widget-container:hover .todoist-settings-btn {
+        opacity: 1;
+      }
+      .todoist-settings-btn:hover {
+        color: var(--color-text-base);
+      }
+      .todoist-widget-container.hide-header .widget-header {
+        display: none;
+      }
+      .todoist-widget-container.hide-header .widget-content > .todoist-settings-btn {
+        display: flex;
+        position: absolute;
+        top: 0.75rem;
+        right: 0.75rem;
+        z-index: 10;
+        opacity: 0;
+      }
+      .todoist-widget-container.hide-header:hover .todoist-settings-btn {
+        opacity: 1;
+      }
+      .todoist-widget-container.frameless .widget-content {
+        border: none !important;
+        border-radius: 0 !important;
+        box-shadow: none !important;
+        background: transparent !important;
+        padding-top: 0 !important;
+      }
+      .todoist-widget-container.frameless.hide-header .widget-content {
+        border-top: none !important;
+        padding-top: 0 !important;
+      }
+      .todoist-task-item.editing .task-edit-btn,
+      .todoist-task-item.editing .task-delete-btn {
+        opacity: 0 !important;
+        transition: opacity 0.15s ease-in-out;
+      }
+      .todoist-task-item.priority-4 {
+        border-left-color: var(--color-priority-1); /* Red for P1 */
+      }
+      .todoist-task-item.priority-3 {
+        border-left-color: var(--color-priority-2); /* Yellow for P2 */
+      }
+      .todoist-task-item.priority-2 {
+        border-left-color: var(--color-priority-3); /* Grey for P3 */
+      }
+      .task-due-date.overdue {
+        color: var(--color-negative) !important;
+      }
+
+      @media (max-width: 768px) {
+        .todoist-settings-btn {
+          opacity: 1;
+          transform: scale(1);
+        }
+        .task-controls {
+            # opacity: 1;
+            # visibility: visible;
+            # transform: translateY(0);
+            width: 100%;
+            margin-top: 0.5rem;
+            justify-content: flex-end;
+        }
+        [data-task-input] {
+            min-height: 2em;
+        }
+        [data-add-task-form] {
+            flex-wrap: wrap;
+        }
+        .task-controls {
+            width: 100%;
+            margin-top: 0.5rem;
+            justify-content: flex-end;
+        }
+        [data-task-input] {
+            min-height: 3.5em; /* Enough for 2 lines of text */
+        }
+        .todoist-task-item {
+            padding-right: 7rem !important;
+        }
+        .todoist-task-item .task-edit-btn,
+        .todoist-task-item .task-delete-btn {
+            opacity: 1 !important;
+            transform: translateY(-50%) translateX(0) !important;
+        }
+        .task-edit-form .task-controls {
+            flex-wrap: wrap;
+        }
+        [data-task-input]::placeholder {
+            opacity: 1;
+        }
+      }
+      
+      .task-list {
+        list-style: none;
+        margin: 0;
+      }
+      .task-list > * {
+        transition: transform 0.25s cubic-bezier(0.4, 0.0, 0.2, 1);
+      }
+      .todoist-task-item-base {
+        display: flex;
+        align-items: center;
+        gap: 2rem;
+        padding: 0.75rem 0.75rem 0.75rem 1.5rem;
+        transition: opacity 0.3s, transform 0.25s cubic-bezier(0.4, 0.0, 0.2, 1), margin 0.25s cubic-bezier(0.4, 0.0, 0.2, 1);
+        position: relative;
+        border-left: 1px solid transparent;
+        will-change: transform;
+      }
+
+      /* Smooth layout shifts when entering/exiting edit mode */
+      .todoist-widget.editing-mode .todoist-task-item {
+        transition: opacity 0.2s ease-in-out, background-color 0.2s ease-in-out, transform 0.25s cubic-bezier(0.4, 0.0, 0.2, 1), margin 0.25s cubic-bezier(0.4, 0.0, 0.2, 1);
+      }
+      .task-checkbox {
+        cursor: pointer;
+      }
+      .task-content-wrapper {
+        flex: 1;
+        display: flex;
+        align-items: center;
+        gap: 1rem;
+      }
+      .todoist-task-item.editing .task-due-date {
+        opacity: 0;
+        transition: opacity 0.15s ease-in-out;
+      }
+      .todoist-task-item.editing .task-checkbox,
+      .todoist-task-item:has(.task-delete-confirm.active) .task-checkbox {
+        opacity: 0 !important;
+        visibility: hidden;
+        pointer-events: none;
+        transition: none !important;
+      }
+      .task-due-date-base {
+        color: var(--color-text-subdue);
+        font-size: 0.85em;
+        min-width: 85px;
+        text-align: right;
+        flex-shrink: 0;
+        transition: opacity 0.2s;
+      }
+      .task-edit-btn-base {
+        background: transparent;
+        border: none;
+        cursor: pointer;
+        color: var(--color-text-base);
+        padding: 0.5rem;
+        font-size: 1.2em;
+        position: absolute;
+        right: 4.5rem;
+
+      }
+      .task-delete-btn-base {
+        background: transparent;
+        border: none;
+        cursor: pointer;
+        color: var(--color-negative);
+        padding: 0.5rem;
+        font-size: 1.2em;
+        position: absolute;
+        right: 0.75rem;
+      }
+      .task-delete-confirm-base {
+        transform: translateY(-50%);
+      }
+      /* Edit form styles */
+      .task-edit-form-base {
+        flex: 1;
+        display: flex;
+        flex-direction: column;
+        gap: 0.5rem;
+        max-width: calc(100% - 85px - 0.5rem);
+      }
+      .task-edit-textarea {
+        background: transparent;
+        border: none;
+        color: var(--color-text-base);
+        outline: 1px solid var(--color-separator);
+        outline-offset: 5px;
+        font-family: inherit;
+        font-size: 1em;
+        resize: none;
+        overflow: hidden;
+        padding: 0;
+        margin: 0;
+        word-wrap: break-word;
+        overflow-wrap: break-word;
+        width: 100%;
+        box-sizing: border-box;
+        display: block;
+      }
+      .task-edit-controls-wrapper {
+        display: flex;
+        justify-content: space-between;
+        align-items: center;
+        margin-top: 8px;
+        margin-left: -5px;
+        margin-right: -5px;
+        animation: edit-controls-appear 0.3s cubic-bezier(0.4, 0.0, 0.2, 1) 0.1s backwards;
+      }
+      @keyframes edit-controls-appear {
+        from {
+          opacity: 0;
+        }
+        to {
+          opacity: 1;
+        }
+      }
+      .task-edit-cancel-btn {
+        background: transparent;
+        border: 1px solid var(--color-separator);
+        color: var(--color-text-base);
+        padding: 0.4rem 0.8rem;
+        border-radius: 4px;
+        cursor: pointer;
+        font-size: 0.85em;
+        transition: all 0.2s;
+        animation: button-appear 0.25s cubic-bezier(0.4, 0.0, 0.2, 1) 0.15s backwards;
+      }
+      @keyframes button-appear {
+        from {
+          opacity: 0;
+        }
+        to {
+          opacity: 1;
+        }
+      }
+      .task-edit-right-controls {
+        display: flex;
+        gap: 0.5rem;
+        align-items: center;
+        opacity: 1;
+        visibility: visible;
+      }
+      .task-edit-right-controls > * {
+        animation: button-appear 0.25s cubic-bezier(0.4, 0.0, 0.2, 1) 0.15s backwards;
+      }
+      .task-edit-right-controls > *:nth-child(2) {
+        animation-delay: 0.18s;
+      }
+      .task-edit-right-controls > *:nth-child(3) {
+        animation-delay: 0.21s;
+      }
+      /* Widget header styles */
+      .task-add-form {
+        display: none;
+        align-items: center;
+        gap: 1.5rem;
+        padding: 0.25rem 0.75rem 0.75rem 1.5rem;
+      }
+      .task-add-form.visible {
+        display: flex;
+      }
+      .task-add-form.active {
+        position: relative;
+        z-index: 100;
+      }
+      .add-sign-wrapper {
+        width: calc(18px + 0.5rem);
+        height: 18px;
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        line-height: 18px;
+        margin-top: 0.1rem;
+        color: var(--color-text-subdue);
+        font-size: 1.2em;
+        transform: translateX(-3px);
+      }
+      .task-input-textarea {
+        flex: 1;
+        background: transparent;
+        border: none;
+        color: var(--color-text-base);
+        font-size: 1em;
+        resize: none;
+        overflow: hidden;
+        min-height: calc(0.4rem * 2 + 1em + 2px);
+        padding: 0.4rem 0;
+        box-sizing: border-box;
+      }
+      .visually-hidden {
+        position: absolute;
+        width: 1px;
+        height: 1px;
+        padding: 0;
+        margin: -1px;
+        overflow: hidden;
+        clip: rect(0, 0, 0, 0);
+        white-space: nowrap;
+        border-width: 0;
+      }
+      .todoist-loading-container {
+        height: 100%;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        animation: loadingContainerEntrance 200ms backwards;
+        animation-delay: 150ms;
+        font-size: 2rem;
+      }
+      .todoist-loading-container > .loading-icon {
+        translate: 0 -250%;
+      }
+      @keyframes loadingContainerEntrance {
+        from {
+          opacity: 0.001;
+        }
+      }
+      .loading-icon {
+        display: block;
+        min-width: 1.5em;
+        width: 1.5em;
+        height: 1.5em;
+        border: 0.25em solid hsl(var(--bghs), calc(var(--scheme) ((var(--scheme) var(--bgl)) + 12%)));
+        border-top-color: hsl(var(--bghs), calc(var(--scheme) ((var(--scheme) var(--bgl)) + 40%)));
+        border-radius: 50%;
+        animation: loadingIconSpin 800ms infinite linear;
+      }
+      @keyframes loadingIconSpin {
+        to {
+          transform: rotate(360deg);
+        }
+      }
+    </style>
+
+    <div data-todoist-container class="widget widget-type-html todoist-widget-container">
+      <div class="widget-header">
+        <h2 class="uppercase">TO-DO</h2>
+        <button type="button" class="todoist-settings-btn">
+          <span class="mdi mdi-cog"></span>
+        </button>
+      </div>
+      <div class="widget-content" data-todoist-widget>
+        <button type="button" class="todoist-settings-btn">
+          <span class="mdi mdi-cog"></span>
+        </button>
+        <div class="todoist-task-list"></div>
+
+        <form data-add-task-form class="task-add-form">
+            <span class="add-sign add-sign-wrapper">+</span>
+            <textarea data-task-input class="task-input-textarea" placeholder="Enter a new task.." rows="1"></textarea>
+            <div class="task-controls">
+              <div class="task-date-wrapper">
+                <input type="text" class="date-input" data-task-date readonly placeholder="Due date" />
+                <span class="mdi mdi-calendar"></span>
+                <div class="custom-calendar">
+                  <div class="calendar-header">
+                    <button type="button" class="prev-month"><span class="mdi mdi-chevron-left"></span></button>
+                    <div class="calendar-month-year"></div>
+                    <button type="button" class="next-month"><span class="mdi mdi-chevron-right"></span></button>
+                  </div>
+                  <div class="calendar-grid"></div>
+                  <div class="calendar-footer">
+                    <button type="button" class="calendar-today">Today</button>
+                    <button type="button" class="calendar-clear">Clear</button>
+                  </div>
+                </div>
+              </div>
+              <select data-task-priority>
+                <option value="4">P1</option>
+                <option value="3">P2</option>
+                <option value="2">P3</option>
+                <option value="1" selected>No Priority</option>
+              </select>
+              <button type="submit" class="task-add-btn"><span class="entersymbol">↵</span></button>
+            </div>
+          </form>
+      </div>
+    </div>
+
+    <div class="todoist-settings-modal">
+      <div class="todoist-settings-content">
+        <h3>TO-DO SETTINGS</h3>
+        <label for="todoist-token-input">API Token:</label>
+        <input type="password" id="todoist-token-input" placeholder="Paste your Todoist API token here" />
+        <p style="color: var(--color-text-subdue); font-size: 0.8em; margin: 0.5rem 0 1rem 0;">
+          Get your token from <a href="https://todoist.com/app/settings/integrations/developer" target="_blank" style="color: var(--color-text-base);">Todoist Settings</a>
+        </p>
+        <div class="todoist-settings-options">
+          <div class="todoist-settings-option">
+            <input type="checkbox" id="todoist-hide-header" checked />
+            <label for="todoist-hide-header">Hide header</label>
+          </div>
+          <div class="todoist-settings-option">
+            <input type="checkbox" id="todoist-frameless" checked />
+            <label for="todoist-frameless">Frameless mode</label>
+          </div>
+        </div>
+        <div class="todoist-settings-actions">
+          <button type="button" class="todoist-settings-cancel">Cancel</button>
+          <button type="button" class="todoist-settings-save primary">Save</button>
+        </div>
+      </div>
+    </div>

@@ -1,0 +1,1331 @@
+
+    <script>
+    (function() {
+      'use strict';
+
+      // Cookie utility functions
+      const CookieManager = {
+        set(name, value, days = 365) {
+          const expires = new Date();
+          expires.setTime(expires.getTime() + days * 24 * 60 * 60 * 1000);
+          document.cookie = `${name}=${value};expires=${expires.toUTCString()};path=/;SameSite=Lax`;
+        },
+        get(name) {
+          const nameEQ = name + "=";
+          const ca = document.cookie.split(';');
+          for (let i = 0; i < ca.length; i++) {
+            let c = ca[i];
+            while (c.charAt(0) === ' ') c = c.substring(1, c.length);
+            if (c.indexOf(nameEQ) === 0) return c.substring(nameEQ.length, c.length);
+          }
+          return null;
+        },
+        delete(name) {
+          document.cookie = `${name}=;expires=Thu, 01 Jan 1970 00:00:00 UTC;path=/;`;
+        }
+      };
+
+      // Task Cache Manager for localStorage caching
+      const TaskCacheManager = {
+        CACHE_KEY: 'todoist_tasks_cache',
+        CACHE_EXPIRY: 24 * 60 * 60 * 1000, // 24 hours in milliseconds
+
+        get() {
+          try {
+            const cached = localStorage.getItem(this.CACHE_KEY);
+            if (!cached) return null;
+
+            const data = JSON.parse(cached);
+            const age = Date.now() - data.timestamp;
+
+            return {
+              tasks: data.tasks || [],
+              isExpired: age > this.CACHE_EXPIRY,
+              age: age,
+              timestamp: data.timestamp
+            };
+          } catch (error) {
+            console.error('Error reading cache:', error);
+            // Clear corrupted cache
+            this.clear();
+            return null;
+          }
+        },
+
+        set(tasks) {
+          try {
+            const data = {
+              version: '1.0',
+              timestamp: Date.now(),
+              tasks: tasks
+            };
+            localStorage.setItem(this.CACHE_KEY, JSON.stringify(data));
+            return true;
+          } catch (error) {
+            console.error('Error writing cache:', error);
+            // Handle quota exceeded errors gracefully
+            if (error.name === 'QuotaExceededError') {
+              console.warn('localStorage quota exceeded, clearing cache');
+              this.clear(); // Clear old cache and try again
+              try {
+                localStorage.setItem(this.CACHE_KEY, JSON.stringify(data));
+                return true;
+              } catch (retryError) {
+                console.error('Cache write failed even after clearing:', retryError);
+              }
+            }
+            return false;
+          }
+        },
+
+        clear() {
+          try {
+            localStorage.removeItem(this.CACHE_KEY);
+          } catch (error) {
+            console.error('Error clearing cache:', error);
+          }
+        },
+
+        updateSingleTask(taskId, updatedTask) {
+          const cache = this.get();
+          if (!cache) return false;
+
+          const taskIndex = cache.tasks.findIndex(t => t.id === taskId);
+          if (taskIndex !== -1) {
+            cache.tasks[taskIndex] = updatedTask;
+            return this.set(cache.tasks);
+          }
+          return false;
+        },
+
+        removeSingleTask(taskId) {
+          const cache = this.get();
+          if (!cache) return false;
+
+          const filteredTasks = cache.tasks.filter(t => t.id !== taskId);
+          return this.set(filteredTasks);
+        },
+
+        addSingleTask(newTask) {
+          const cache = this.get();
+          const tasks = cache ? cache.tasks : [];
+          tasks.push(newTask);
+          return this.set(tasks);
+        }
+      };
+
+      // Date formatting utility
+      function parseLocalDate(dateStr) {
+        const parts = dateStr.split('-');
+        return new Date(parseInt(parts[0]), parseInt(parts[1]) - 1, parseInt(parts[2]));
+      }
+
+      function formatFriendlyDate(dateStr) {
+        if (!dateStr) return '';
+
+        const targetDate = parseLocalDate(dateStr);
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+
+        const diffTime = targetDate - today;
+        const diffDays = Math.round(diffTime / (1000 * 60 * 60 * 24));
+
+        if (diffDays === 0) return 'Today';
+        if (diffDays === -1) return 'Yesterday';
+        if (diffDays === 1) return 'Tomorrow';
+        if (diffDays === 2) return '2 days';
+        if (diffDays === 3) return '3 days';
+        if (diffDays === 4) return '4 days';
+        if (diffDays === 5) return '5 days';
+        if (diffDays === 6) return '6 days';
+        if (diffDays === 7) return '1 week';
+        if (diffDays === -2) return '2 days ago';
+        if (diffDays === -3) return '3 days ago';
+        if (diffDays === -4) return '4 days ago';
+        if (diffDays === -5) return '5 days ago';
+        if (diffDays === -6) return '6 days ago';
+        if (diffDays === -7) return '1 week ago';
+
+        if (diffDays > 7) {
+          const weeks = Math.floor(diffDays / 7);
+          return weeks === 1 ? '1 week' : `${weeks} weeks`;
+        }
+        if (diffDays < -7) {
+          const weeks = Math.floor(Math.abs(diffDays) / 7);
+          return weeks === 1 ? '1 week ago' : `${weeks} weeks ago`;
+        }
+
+        return dateStr;
+      }
+
+      function isOverdue(dateStr) {
+        if (!dateStr) return false;
+        const targetDate = parseLocalDate(dateStr);
+        const today = new Date();
+        today.setHours(0, 0, 0, 0);
+        return targetDate < today;
+      }
+
+      // Generate task list item HTML
+      function createTaskElement(task) {
+        const li = document.createElement('li');
+        li.className = 'todoist-task-item todoist-task-item-base';
+        if (task.priority > 1) {
+          li.classList.add(`priority-${task.priority}`);
+        }
+        const descriptionAttr = task.description ? ` title="${task.description}"` : '';
+        const friendlyDate = task.due ? formatFriendlyDate(task.due.date) : '';
+        const overdueClass = task.due && isOverdue(task.due.date) ? ' overdue' : '';
+        const dueDateHtml = friendlyDate ? `<span class="task-due-date task-due-date-base${overdueClass}">${friendlyDate}</span>` : `<span class="task-due-date task-due-date-base"></span>`;
+        const contentColor = task.due && isOverdue(task.due.date) ? ' style="color: var(--color-negative);"' : '';
+
+        li.innerHTML = `
+          <input type="checkbox" class="task-checkbox" data-task-id="${task.id}" />
+          <div class="task-content-wrapper">
+            <span class="task-content" ${descriptionAttr}${contentColor}>${task.content}</span>
+            ${dueDateHtml}
+          </div>
+          <button class="task-edit-btn task-edit-btn-base" data-task-id="${task.id}" data-task-content="${task.content.replace(/"/g, '&quot;')}" data-task-due="${task.due ? task.due.date : ''}" data-task-priority="${task.priority}">
+            <span class="mdi mdi-pencil-outline"></span>
+          </button>
+          <button class="task-delete-btn task-delete-btn-base" data-task-id="${task.id}">
+            <span class="mdi mdi-trash-can-outline"></span>
+          </button>
+          <div class="task-delete-confirm task-delete-confirm-base" data-task-id="${task.id}">
+            <button class="task-confirm-cancel">
+              <span class="mdi mdi-close"></span>
+            </button>
+            <button class="task-confirm-yes">
+              <span class="mdi mdi-check"></span>
+            </button>
+          </div>
+        `;
+        return li;
+      }
+
+      // Reusable FLIP animation helper
+      function applyFLIPAnimation(elements, beforePositions) {
+        requestAnimationFrame(() => {
+          elements.forEach((el, i) => {
+            if (!beforePositions[i]) return;
+            const afterPosition = el.getBoundingClientRect();
+            const deltaY = beforePositions[i].top - afterPosition.top;
+            if (deltaY !== 0) {
+              el.style.transform = `translateY(${deltaY}px)`;
+              el.style.transition = 'none';
+              requestAnimationFrame(() => {
+                el.style.transition = '';
+                el.style.transform = '';
+              });
+            }
+          });
+        });
+      }
+
+      // Helper to toggle button visibility
+      function setButtonVisibility(taskItem, visible) {
+        const editBtn = taskItem.querySelector('.task-edit-btn');
+        const deleteBtn = taskItem.querySelector('.task-delete-btn');
+        const display = visible ? '' : 'none';
+        if (editBtn) editBtn.style.display = display;
+        if (deleteBtn) deleteBtn.style.display = display;
+      }
+
+      // Helper to find insertion point for task sorting
+      function findTaskInsertionPoint(taskList, task) {
+        const taskDate = task.due ? task.due.date : null;
+        for (const sibling of taskList.children) {
+          const editBtn = sibling.querySelector('.task-edit-btn');
+          const siblingPriority = editBtn ? parseInt(editBtn.getAttribute('data-task-priority')) : 1;
+          const siblingDate = editBtn ? editBtn.getAttribute('data-task-due') : null;
+
+          if (task.priority > siblingPriority) return sibling;
+          
+          if (task.priority === siblingPriority) {
+            if (taskDate && siblingDate && taskDate < siblingDate) return sibling;
+            if (taskDate && !siblingDate) return sibling;
+          }
+        }
+        return null;
+      }
+
+      // Generate calendar HTML (reusable for both add and edit modes)
+      function createCalendarHTML() {
+        return `
+          <div class="custom-calendar">
+            <div class="calendar-header">
+              <button type="button" class="prev-month"><span class="mdi mdi-chevron-left"></span></button>
+              <div class="calendar-month-year"></div>
+              <button type="button" class="next-month"><span class="mdi mdi-chevron-right"></span></button>
+            </div>
+            <div class="calendar-grid"></div>
+            <div class="calendar-footer">
+              <button type="button" class="calendar-today">Today</button>
+              <button type="button" class="calendar-clear">Clear</button>
+            </div>
+          </div>
+        `;
+      }
+
+      // Update task UI with new data
+      function updateTaskUI(taskItem, updatedTask) {
+        const friendlyDate = updatedTask.due ? formatFriendlyDate(updatedTask.due.date) : '';
+        const contentColor = updatedTask.due && isOverdue(updatedTask.due.date) ? 'color: var(--color-negative);' : '';
+        const overdueClass = updatedTask.due && isOverdue(updatedTask.due.date) ? ' overdue' : '';
+
+        const taskContentSpan = taskItem.querySelector('.task-content');
+        const taskDueDateSpan = taskItem.querySelector('.task-due-date');
+        const editBtn = taskItem.querySelector('.task-edit-btn');
+
+        taskContentSpan.textContent = updatedTask.content;
+        taskContentSpan.style.cssText = contentColor;
+        taskDueDateSpan.textContent = friendlyDate;
+        taskDueDateSpan.className = `task-due-date task-due-date-base${overdueClass}`;
+
+        if (editBtn) {
+          editBtn.setAttribute('data-task-content', updatedTask.content);
+          editBtn.setAttribute('data-task-due', updatedTask.due ? updatedTask.due.date : '');
+          editBtn.setAttribute('data-task-priority', updatedTask.priority);
+        }
+
+        // Update priority classes
+        taskItem.className = 'todoist-task-item todoist-task-item-base';
+        if (updatedTask.priority > 1) {
+          taskItem.classList.add(`priority-${updatedTask.priority}`);
+        }
+      }
+
+      // Exit edit mode and restore task display
+      function exitEditMode(widget, taskItem, editForm, beforePositions, allTasks) {
+        widget.classList.remove('editing-mode');
+        taskItem.classList.remove('editing', 'animating-to-p1', 'animating-to-p2', 'animating-to-p3', 'animating-to-none');
+        taskItem.style.removeProperty('--current-border-color');
+        
+        const taskContentDiv = taskItem.querySelector('div');
+        const taskContentSpan = taskItem.querySelector('.task-content');
+        const taskDueDateSpan = taskItem.querySelector('.task-due-date');
+        
+        taskContentDiv.style.alignItems = 'center';
+        taskContentSpan.style.display = '';
+        taskDueDateSpan.style.display = '';
+        editForm.remove();
+        setButtonVisibility(taskItem, true);
+
+        applyFLIPAnimation(allTasks, beforePositions);
+      }
+
+      // Complete a task with animation
+      async function completeTask(taskId, taskItem, widget, token) {
+        const response = await fetch(`/todoist-api/api/v1/tasks/${taskId}/close`, {
+          method: 'POST',
+          headers: { 'Authorization': `Bearer ${token}` }
+        });
+        
+        if (!response.ok) throw new Error('Failed to complete task');
+        
+        // Update cache
+        TaskCacheManager.removeSingleTask(taskId);
+
+        // Animate removal
+        const taskList = widget.querySelector('.task-list');
+        const allTasks = Array.from(taskList.children);
+        const beforePositions = allTasks.map(task => task.getBoundingClientRect());
+        
+        taskItem.style.opacity = '0.5';
+        
+        setTimeout(() => {
+          taskItem.remove();
+          const remainingTasks = Array.from(taskList.children);
+          const remainingPositions = beforePositions.filter((_, i) => allTasks[i] !== taskItem);
+          applyFLIPAnimation(remainingTasks, remainingPositions);
+        }, 300);
+      }
+
+      // Custom Calendar Implementation
+      class CustomCalendar {
+        constructor(wrapper) {
+          this.wrapper = wrapper;
+          this.input = wrapper.querySelector('.date-input');
+          this.calendar = wrapper.querySelector('.custom-calendar');
+          this.grid = wrapper.querySelector('.calendar-grid');
+          this.monthYearDisplay = wrapper.querySelector('.calendar-month-year');
+          this.selectedDate = null;
+          this.currentMonth = new Date().getMonth();
+          this.currentYear = new Date().getFullYear();
+          this.abortController = new AbortController();
+          this.init();
+        }
+
+        destroy() {
+          this.abortController.abort();
+        }
+
+        init() {
+          const { signal } = this.abortController;
+          
+          this.input.addEventListener('click', (e) => {
+            e.stopPropagation();
+            this.toggle();
+          }, { signal });
+
+          this.wrapper.querySelector('.prev-month').addEventListener('click', () => {
+            this.currentMonth--;
+            if (this.currentMonth < 0) {
+              this.currentMonth = 11;
+              this.currentYear--;
+            }
+            this.render();
+          }, { signal });
+
+          this.wrapper.querySelector('.next-month').addEventListener('click', () => {
+            this.currentMonth++;
+            if (this.currentMonth > 11) {
+              this.currentMonth = 0;
+              this.currentYear++;
+            }
+            this.render();
+          }, { signal });
+
+          this.wrapper.querySelector('.calendar-today').addEventListener('click', () => {
+            const today = new Date();
+            this.selectDate(today);
+            this.hide();
+          }, { signal });
+
+          this.wrapper.querySelector('.calendar-clear').addEventListener('click', () => {
+            this.selectedDate = null;
+            this.input.value = '';
+            this.input.removeAttribute('data-date');
+            this.hide();
+          }, { signal });
+
+          document.addEventListener('click', (e) => {
+            // Only handle clicks for this specific calendar instance
+            if (this.calendar.classList.contains('visible') &&
+                !this.wrapper.contains(e.target) && 
+                !this.calendar.contains(e.target)) {
+              this.hide();
+            }
+          }, { signal });
+
+          this.calendar.addEventListener('mouseleave', () => {
+            this.hide();
+          }, { signal });
+
+          this.render();
+        }
+
+        toggle() {
+          if (this.calendar.classList.contains('visible')) {
+            this.hide();
+          } else {
+            this.show();
+          }
+        }
+
+        show() {
+          if (this.selectedDate) {
+            this.currentMonth = this.selectedDate.getMonth();
+            this.currentYear = this.selectedDate.getFullYear();
+          } else {
+            const now = new Date();
+            this.currentMonth = now.getMonth();
+            this.currentYear = now.getFullYear();
+          }
+          this.render();
+          
+          // Move calendar to body for top-level rendering
+          if (this.calendar.parentElement !== document.body) {
+            document.body.appendChild(this.calendar);
+          }
+          
+          // Keep controls visible while calendar is open
+          const controlsContainer = this.wrapper.closest('[data-add-task-form]');
+          if (controlsContainer) {
+            const controls = controlsContainer.querySelector('.task-controls');
+            if (controls) controls.classList.add('visible');
+          }
+          
+          this.calendar.classList.add('visible');
+          
+          // Smart positioning to keep calendar in viewport
+          requestAnimationFrame(() => {
+            this.adjustPosition();
+          });
+        }
+
+        adjustPosition() {
+          const inputRect = this.input.getBoundingClientRect();
+          const calendarRect = this.calendar.getBoundingClientRect();
+          const viewportHeight = window.innerHeight;
+          const viewportWidth = window.innerWidth;
+          
+          // Use fixed positioning for body-level calendar
+          this.calendar.style.position = 'fixed';
+          this.calendar.style.top = '';
+          this.calendar.style.bottom = '';
+          this.calendar.style.left = '';
+          this.calendar.style.right = '';
+          
+          // Calculate vertical position
+          const spaceBelow = viewportHeight - inputRect.bottom;
+          const spaceAbove = inputRect.top;
+          const calendarHeight = calendarRect.height;
+          
+          if (spaceBelow >= calendarHeight + 8) {
+            // Show below input
+            this.calendar.style.top = `${inputRect.bottom + 8}px`;
+          } else if (spaceAbove >= calendarHeight + 8) {
+            // Show above input
+            this.calendar.style.bottom = `${viewportHeight - inputRect.top + 8}px`;
+          } else {
+            // Not enough space either way, show below and let it scroll
+            this.calendar.style.top = `${inputRect.bottom + 8}px`;
+          }
+          
+          // Calculate horizontal position
+          const calendarWidth = calendarRect.width;
+          let leftPosition = inputRect.left;
+          
+          // Check if calendar would overflow right edge
+          if (leftPosition + calendarWidth > viewportWidth - 16) {
+            // Align to right edge of input or viewport
+            leftPosition = Math.max(16, viewportWidth - calendarWidth - 16);
+          }
+          
+          this.calendar.style.left = `${leftPosition}px`;
+        }
+
+        hide() {
+          this.calendar.classList.remove('visible');
+          
+          // Hide controls when calendar closes
+          const controlsContainer = this.wrapper.closest('[data-add-task-form]');
+          if (controlsContainer) {
+            const controls = controlsContainer.querySelector('.task-controls');
+            const widget = controlsContainer.closest('[data-todoist-widget]');
+            if (controls) controls.classList.remove('visible');
+            if (widget) widget.classList.remove('input-focused', 'adding-task');
+            controlsContainer.classList.remove('active');
+          }
+        }
+
+        isVisible() {
+          return this.calendar.classList.contains('visible');
+        }
+
+        render() {
+          const monthNames = ['January', 'February', 'March', 'April', 'May', 'June',
+                            'July', 'August', 'September', 'October', 'November', 'December'];
+          this.monthYearDisplay.textContent = `${monthNames[this.currentMonth]} ${this.currentYear}`;
+
+          this.grid.innerHTML = '';
+
+          const dayHeaders = ['S', 'M', 'T', 'W', 'T', 'F', 'S'];
+          dayHeaders.forEach(day => {
+            const header = document.createElement('div');
+            header.className = 'calendar-day-header';
+            header.textContent = day;
+            this.grid.appendChild(header);
+          });
+
+          const firstDay = new Date(this.currentYear, this.currentMonth, 1).getDay();
+          const daysInMonth = new Date(this.currentYear, this.currentMonth + 1, 0).getDate();
+          const daysInPrevMonth = new Date(this.currentYear, this.currentMonth, 0).getDate();
+
+          const today = new Date();
+          today.setHours(0, 0, 0, 0);
+
+          for (let i = firstDay - 1; i >= 0; i--) {
+            const day = daysInPrevMonth - i;
+            const date = new Date(this.currentYear, this.currentMonth - 1, day);
+            this.createDayElement(day, date, true);
+          }
+
+          for (let day = 1; day <= daysInMonth; day++) {
+            const date = new Date(this.currentYear, this.currentMonth, day);
+            this.createDayElement(day, date, false);
+          }
+
+          const totalCells = this.grid.children.length - 7;
+          const remainingCells = 42 - totalCells - 7;
+          for (let day = 1; day <= remainingCells; day++) {
+            const date = new Date(this.currentYear, this.currentMonth + 1, day);
+            this.createDayElement(day, date, true);
+          }
+        }
+
+        createDayElement(day, date, isOtherMonth) {
+          const dayEl = document.createElement('div');
+          dayEl.className = 'calendar-day';
+          dayEl.textContent = day;
+
+          if (isOtherMonth) {
+            dayEl.classList.add('other-month');
+          }
+
+          const today = new Date();
+          today.setHours(0, 0, 0, 0);
+          const compareDate = new Date(date);
+          compareDate.setHours(0, 0, 0, 0);
+
+          if (compareDate.getTime() === today.getTime()) {
+            dayEl.classList.add('today');
+          }
+
+          if (this.selectedDate) {
+            const selected = new Date(this.selectedDate);
+            selected.setHours(0, 0, 0, 0);
+            if (compareDate.getTime() === selected.getTime()) {
+              dayEl.classList.add('selected');
+            }
+          }
+
+          dayEl.addEventListener('click', () => {
+            this.selectDate(date);
+            this.hide();
+          });
+
+          this.grid.appendChild(dayEl);
+        }
+
+        selectDate(date) {
+          this.selectedDate = new Date(date);
+          const year = date.getFullYear();
+          const month = String(date.getMonth() + 1).padStart(2, '0');
+          const day = String(date.getDate()).padStart(2, '0');
+          const dateStr = `${year}-${month}-${day}`;
+
+          this.input.value = dateStr;
+          this.input.setAttribute('data-date', dateStr);
+          this.render();
+        }
+
+        getValue() {
+          return this.input.getAttribute('data-date') || '';
+        }
+
+        clear() {
+          this.selectedDate = null;
+          this.input.value = '';
+          this.input.removeAttribute('data-date');
+        }
+      }
+
+      // Helper function to display tasks (reusable for cache and API data)
+      function displayTasks(tasks, widget, source = 'api') {
+        const taskListContainer = widget.querySelector('.todoist-task-list');
+
+        if (!tasks || tasks.length === 0) {
+          taskListContainer.innerHTML = '<p style="color: var(--color-text-subdue); padding: 1rem;">No tasks found</p>';
+          return;
+        }
+
+        // Sort tasks by priority (4=P1, 3=P2, 2=P3, 1=no priority), then by due date
+        const sortedTasks = [...tasks].sort((a, b) => {
+          // Primary sort: priority (higher priority first)
+          if (b.priority !== a.priority) {
+            return b.priority - a.priority;
+          }
+          // Secondary sort: due date (earlier dates first)
+          const aDate = a.due ? a.due.date : null;
+          const bDate = b.due ? b.due.date : null;
+          if (aDate && bDate) {
+            return aDate.localeCompare(bDate);
+          }
+          if (aDate) return -1; // Tasks with due dates come before tasks without
+          if (bDate) return 1;
+          return 0;
+        });
+
+        const ul = document.createElement('ul');
+        ul.className = 'list task-list';
+
+        sortedTasks.forEach(task => {
+          ul.appendChild(createTaskElement(task));
+        });
+
+        taskListContainer.innerHTML = '';
+        taskListContainer.appendChild(ul);
+      }
+
+      async function loadTodoistTasks(widget, token) {
+        const taskListContainer = widget.querySelector('.todoist-task-list');
+
+        // Try to load from cache first
+        const cache = TaskCacheManager.get();
+        let hasDisplayedCache = false;
+
+        if (cache && cache.tasks.length > 0) {
+          // Display cached tasks immediately (no loading indicator)
+          console.log('Displaying cached tasks', cache.isExpired ? '(expired)' : '(fresh)');
+          displayTasks(cache.tasks, widget, 'cache');
+          hasDisplayedCache = true;
+        } else {
+          // No cache available, show loading indicator
+          taskListContainer.innerHTML = '<div class="todoist-loading-container"><div class="visually-hidden">Loading</div><div class="loading-icon" aria-hidden="true"></div></div>';
+        }
+
+        // Always fetch fresh data from API (even if cache exists)
+        try {
+          const response = await fetch('/todoist-api/api/v1/tasks', {
+            method: 'GET',
+            headers: { 'Authorization': `Bearer ${token}` }
+          });
+
+          if (!response.ok) {
+            // Handle auth errors by clearing cache
+            if (response.status === 401 || response.status === 403) {
+              console.warn('Auth error, clearing cache');
+              TaskCacheManager.clear();
+            }
+
+            // If we have cache, keep showing it with a warning
+            if (hasDisplayedCache) {
+              console.warn('API failed but showing cached data');
+              // Could add visual indicator here in future
+              return;
+            }
+
+            // No cache, show error
+            taskListContainer.innerHTML = '<p style="color: var(--color-negative); padding: 1rem;">Failed to load tasks. Check your API token.</p>';
+            return;
+          }
+
+
+          const apiResponse = await response.json();
+          // Some APIs return { results: [...] }, others return an array directly
+          const tasks = Array.isArray(apiResponse) ? apiResponse : (Array.isArray(apiResponse.results) ? apiResponse.results : []);
+
+          if (tasks.length > 0) {
+            // Update cache with fresh data
+            TaskCacheManager.set(tasks);
+            // Display fresh tasks
+            displayTasks(tasks, widget, 'api');
+          } else {
+            console.error('API did not return an array of tasks:', apiResponse);
+            taskListContainer.innerHTML = '<p style="color: var(--color-negative); padding: 1rem;">Error loading tasks</p>';
+          }
+
+        } catch (error) {
+          console.error('Error loading tasks:', error);
+
+          // If we have cache, keep showing it
+          if (hasDisplayedCache) {
+            console.warn('API error but showing cached data');
+            return;
+          }
+
+          // No cache, show error
+          taskListContainer.innerHTML = '<p style="color: var(--color-negative); padding: 1rem;">Error loading tasks</p>';
+        }
+      }
+
+      function initTodoist() {
+        const containers = document.querySelectorAll('[data-todoist-container]');
+        containers.forEach(container => {
+          if (container.dataset.todoistInitialized) return;
+          container.dataset.todoistInitialized = 'true';
+
+          const widget = container.querySelector('[data-todoist-widget]');
+          if (!widget) return;
+          const token = CookieManager.get('todoist_token');
+          
+          // Move modal to document body to ensure it's truly top-level
+          const settingsModal = document.querySelector('.todoist-settings-modal');
+          if (settingsModal && settingsModal.parentElement !== document.body) {
+            document.body.appendChild(settingsModal);
+          }
+          
+          const settingsBtns = container.querySelectorAll('.todoist-settings-btn');
+          const refreshBtn = container.querySelector('.todoist-refresh-btn');
+          const settingsSaveBtn = document.querySelector('.todoist-settings-save');
+          const settingsCancelBtn = document.querySelector('.todoist-settings-cancel');
+          const tokenInput = document.querySelector('#todoist-token-input');
+
+          if (settingsBtns.length > 0) {
+            settingsBtns.forEach(settingsBtn => {
+              settingsBtn.addEventListener('click', (e) => {
+                e.preventDefault();
+                const currentToken = CookieManager.get('todoist_token') || '';
+                tokenInput.value = currentToken;
+              
+              // Load current settings (default to true if not set)
+              const hideHeaderCookie = CookieManager.get('todoist_hide_header');
+              const framelessCookie = CookieManager.get('todoist_frameless');
+              const hideHeader = hideHeaderCookie === null ? true : hideHeaderCookie === 'true';
+              const frameless = framelessCookie === null ? true : framelessCookie === 'true';
+              const hideHeaderCheckbox = document.querySelector('#todoist-hide-header');
+              const framelessCheckbox = document.querySelector('#todoist-frameless');
+              if (hideHeaderCheckbox) hideHeaderCheckbox.checked = hideHeader;
+              if (framelessCheckbox) framelessCheckbox.checked = frameless;
+              
+              settingsModal.classList.add('visible');
+              });
+            });
+          }
+
+          if (settingsSaveBtn) {
+            settingsSaveBtn.addEventListener('click', () => {
+              const oldToken = CookieManager.get('todoist_token') || '';
+              const newToken = tokenInput.value.trim();
+              if (newToken) {
+                // Clear cache if token changed
+                if (newToken !== oldToken) {
+                  console.log('Token changed, clearing cache');
+                  TaskCacheManager.clear();
+                }
+
+                CookieManager.set('todoist_token', newToken);
+                
+                // Save header and frameless settings
+                const hideHeaderCheckbox = document.querySelector('#todoist-hide-header');
+                const framelessCheckbox = document.querySelector('#todoist-frameless');
+                if (hideHeaderCheckbox) {
+                  CookieManager.set('todoist_hide_header', hideHeaderCheckbox.checked);
+                  container.classList.toggle('hide-header', hideHeaderCheckbox.checked);
+                }
+                if (framelessCheckbox) {
+                  CookieManager.set('todoist_frameless', framelessCheckbox.checked);
+                  container.classList.toggle('frameless', framelessCheckbox.checked);
+                }
+                
+                settingsModal.classList.remove('visible');
+                loadTodoistTasks(widget, newToken);
+                const form = widget.querySelector('[data-add-task-form]');
+                if (form) form.style.display = 'flex';
+              } else {
+                alert('Please enter a valid token');
+              }
+            });
+          }
+
+          if (settingsCancelBtn) {
+            settingsCancelBtn.addEventListener('click', () => {
+              settingsModal.classList.remove('visible');
+            });
+          }
+
+          if (settingsModal) {
+            settingsModal.addEventListener('click', (e) => {
+              if (e.target === settingsModal) {
+                settingsModal.classList.remove('visible');
+              }
+            });
+
+            // Handle keyboard events for settings modal
+            document.addEventListener('keydown', (e) => {
+              if (!settingsModal.classList.contains('visible')) return;
+              
+              if (e.key === 'Escape') {
+                e.preventDefault();
+                settingsModal.classList.remove('visible');
+              } else if (e.key === 'Enter') {
+                e.preventDefault();
+                settingsSaveBtn.click();
+              }
+            });
+          }
+
+          if (refreshBtn) {
+            refreshBtn.addEventListener('click', (e) => {
+              e.preventDefault();
+              const currentToken = CookieManager.get('todoist_token');
+              if (currentToken) {
+                loadTodoistTasks(widget, currentToken);
+              }
+            });
+          }
+
+          const addForm = container.querySelector('[data-add-task-form]');
+
+          // Apply saved settings (default to true if not set)
+          const hideHeaderCookie = CookieManager.get('todoist_hide_header');
+          const framelessCookie = CookieManager.get('todoist_frameless');
+          const hideHeader = hideHeaderCookie === null ? true : hideHeaderCookie === 'true';
+          const frameless = framelessCookie === null ? true : framelessCookie === 'true';
+          container.classList.toggle('hide-header', hideHeader);
+          container.classList.toggle('frameless', frameless);
+          
+          if (token) {
+            loadTodoistTasks(widget, token);
+            if (addForm) addForm.style.display = 'flex';
+          } else {
+            const taskListContainer = widget.querySelector('.todoist-task-list');
+            taskListContainer.innerHTML = `
+              <div style="padding: 2rem 1rem; text-align: center;">
+                <p style="color: var(--color-text-base); margin: 0 0 0.5rem 0; font-weight: 500;">Setup Required</p>
+                <p style="color: var(--color-text-subdue); margin: 0; font-size: 0.9em;">Click the settings icon (<span class="mdi mdi-cog"></span>) above to configure your Todoist API token</p>
+              </div>
+            `;
+            if (addForm) addForm.style.display = 'none';
+          }
+
+          widget.addEventListener('change', async (e) => {
+            if (e.target.type === 'checkbox' && e.target.hasAttribute('data-task-id')) {
+              const checkbox = e.target;
+              const taskId = checkbox.getAttribute('data-task-id');
+              const taskItem = checkbox.closest('li');
+              const currentToken = CookieManager.get('todoist_token');
+              if (!currentToken) {
+                alert('API token not configured');
+                checkbox.checked = false;
+                return;
+              }
+              checkbox.disabled = true;
+              try {
+                await completeTask(taskId, taskItem, widget, currentToken);
+              } catch (error) {
+                console.error('Error completing task:', error);
+                alert('Failed to complete task');
+                checkbox.checked = false;
+                checkbox.disabled = false;
+              }
+            }
+          });
+
+          if (addForm) {
+            const taskInput = addForm.querySelector('[data-task-input]');
+            const taskControls = addForm.querySelector('.task-controls');
+            const taskDateWrapper = addForm.querySelector('.task-date-wrapper');
+            const prioritySelect = addForm.querySelector('[data-task-priority]');
+
+            // Clean up old calendar if it exists
+            if (widget._calendar) {
+              widget._calendar.destroy();
+            }
+            const calendar = widget._calendar = new CustomCalendar(taskDateWrapper);
+
+            taskInput.addEventListener('focus', () => {
+              taskControls.classList.add('visible');
+              widget.classList.add('input-focused', 'adding-task');
+              addForm.classList.add('active');
+            });
+
+            taskInput.addEventListener('keydown', (e) => {
+              if (e.key === 'Enter') {
+                e.preventDefault();
+                addForm.dispatchEvent(new Event('submit'));
+              } else if (e.key === 'Escape') {
+                e.preventDefault();
+                taskInput.value = '';
+                taskInput.blur();
+                taskControls.classList.remove('visible');
+                widget.classList.remove('input-focused', 'adding-task');
+                addForm.classList.remove('active');
+              }
+            });
+
+            // Use event delegation on the widget's parent column instead of document
+            const handleOutsideClick = (e) => {
+              if (addForm.classList.contains('active') &&
+                  !addForm.contains(e.target) && 
+                  !calendar.isVisible()) {
+                taskControls.classList.remove('visible');
+                widget.classList.remove('input-focused', 'adding-task');
+                addForm.classList.remove('active');
+              }
+            };
+            
+            // Only add once per widget
+            if (!widget._outsideClickHandler) {
+              widget._outsideClickHandler = handleOutsideClick;
+              document.addEventListener('click', handleOutsideClick);
+            }
+
+            addForm.addEventListener('submit', async (e) => {
+              e.preventDefault();
+              const input = taskInput;
+              const content = input.value.trim();
+              if (!content) return;
+              const currentToken = CookieManager.get('todoist_token');
+              if (!currentToken) {
+                alert('API token not configured');
+                return;
+              }
+              const submitBtn = addForm.querySelector('.task-add-btn');
+              submitBtn.disabled = true;
+
+              const taskData = { content };
+              const selectedPriority = parseInt(prioritySelect.value);
+              if (selectedPriority > 1) {
+                taskData.priority = selectedPriority;
+              }
+              const dateValue = calendar.getValue();
+              if (dateValue) {
+                taskData.due_date = dateValue;
+              }
+
+              try {
+                const response = await fetch('/todoist-api/api/v1/tasks', {
+                  method: 'POST',
+                  headers: { 'Authorization': `Bearer ${currentToken}`, 'Content-Type': 'application/json' },
+                  body: JSON.stringify(taskData)
+                });
+                if (response.ok) {
+                  const newTask = await response.json();
+                  TaskCacheManager.addSingleTask(newTask);
+
+                  input.value = '';
+                  calendar.clear();
+                  prioritySelect.value = '1';
+                  taskControls.classList.remove('visible');
+                  widget.classList.remove('input-focused', 'adding-task');
+                  addForm.classList.remove('active');
+                  submitBtn.disabled = false;
+                  
+                  const taskList = widget.querySelector('ul.list');
+                  if (!taskList) {
+                    location.reload();
+                    return;
+                  }
+
+                  const li = createTaskElement(newTask);
+                  const insertBefore = findTaskInsertionPoint(taskList, newTask);
+                  
+                  if (insertBefore) {
+                    taskList.insertBefore(li, insertBefore);
+                  } else {
+                    taskList.appendChild(li);
+                  }
+                } else {
+                  const errorText = await response.text();
+                  console.error('Failed to add task:', response.status, errorText);
+                  alert('Failed to add task: ' + response.status);
+                  submitBtn.disabled = false;
+                }
+              } catch (error) {
+                console.error('Error adding task:', error, error.message);
+                alert('Error adding task: ' + (error.message || 'Unknown error'));
+                submitBtn.disabled = false;
+              }
+            });
+          }
+
+          widget.addEventListener('click', async (e) => {
+            const target = e.target.closest('button');
+            if (!target) return;
+            if (target.classList.contains('task-edit-btn')) {
+              const taskId = target.getAttribute('data-task-id');
+              const taskContent = target.getAttribute('data-task-content');
+              const taskDue = target.getAttribute('data-task-due');
+              const taskPriority = target.getAttribute('data-task-priority');
+              const taskItem = target.closest('li');
+              const taskContentSpan = taskItem.querySelector('.task-content');
+              const taskDueDateSpan = taskItem.querySelector('.task-due-date');
+
+              const taskContentDiv = taskItem.querySelector('div');
+              taskContentDiv.style.alignItems = 'flex-start';
+
+              // FLIP animation: Capture positions before edit mode
+              const taskList = widget.querySelector('.task-list');
+              const allTasks = Array.from(taskList.children);
+              const beforePositions = allTasks.map(task => task.getBoundingClientRect());
+
+              // Add editing classes
+              widget.classList.add('editing-mode');
+              taskItem.classList.add('editing');
+
+              // Capture the original span's height and line-height before hiding it
+              const originalHeight = taskContentSpan.offsetHeight;
+              const computedStyle = window.getComputedStyle(taskContentSpan);
+              const originalLineHeight = computedStyle.lineHeight;
+
+              const editForm = document.createElement('div');
+              editForm.className = 'task-edit-form task-edit-form-base';
+
+              const contentInput = document.createElement('textarea');
+              contentInput.className = 'task-edit-textarea';
+              contentInput.value = taskContent;
+              contentInput.style.minHeight = originalHeight + 'px';
+              contentInput.style.lineHeight = originalLineHeight;
+
+              const autoResize = () => {
+                contentInput.style.height = '1px';
+                contentInput.style.height = contentInput.scrollHeight + 'px';
+              };
+
+              contentInput.addEventListener('input', autoResize);
+
+              setTimeout(() => {
+                autoResize();
+                contentInput.focus();
+              }, 0);
+
+              const controlsWrapper = document.createElement('div');
+              controlsWrapper.className = 'task-edit-controls-wrapper';
+
+              const cancelBtn = document.createElement('button');
+              cancelBtn.className = 'task-edit-cancel-btn';
+              cancelBtn.textContent = 'Cancel';
+
+              const rightControls = document.createElement('div');
+              rightControls.className = 'task-controls task-edit-right-controls';
+
+              const dateWrapper = document.createElement('div');
+              dateWrapper.className = 'task-date-wrapper';
+              dateWrapper.innerHTML = `
+                <input type="text" class="date-input" readonly placeholder="Due date" value="${taskDue}" data-date="${taskDue}" />
+                <span class="mdi mdi-calendar"></span>
+                ${createCalendarHTML()}
+              `;
+
+              const editCalendar = new CustomCalendar(dateWrapper);
+
+              const prioritySelect = document.createElement('select');
+              const priorities = [{val: 4, label: 'P1'}, {val: 3, label: 'P2'}, {val: 2, label: 'P3'}, {val: 1, label: 'No Priority'}];
+              prioritySelect.innerHTML = priorities.map(p => 
+                `<option value="${p.val}" ${taskPriority === String(p.val) ? 'selected' : ''}>${p.label}</option>`
+              ).join('');
+
+              const saveBtn = document.createElement('button');
+              saveBtn.className = 'task-add-btn';
+              saveBtn.innerHTML = '<span class="entersymbol">↵</span>';
+
+              rightControls.appendChild(dateWrapper);
+              rightControls.appendChild(prioritySelect);
+              rightControls.appendChild(saveBtn);
+
+              controlsWrapper.appendChild(cancelBtn);
+              controlsWrapper.appendChild(rightControls);
+
+              editForm.appendChild(contentInput);
+              editForm.appendChild(controlsWrapper);
+
+              // Update priority indicator bar with CSS animation
+              prioritySelect.addEventListener('change', () => {
+                const selectedPriority = parseInt(prioritySelect.value);
+
+                // Store current border color as CSS variable for animation start
+                const currentColor = window.getComputedStyle(taskItem).borderLeftColor;
+                taskItem.style.setProperty('--current-border-color', currentColor);
+
+                // Remove any existing animation classes
+                taskItem.classList.remove('animating-to-p1', 'animating-to-p2', 'animating-to-p3', 'animating-to-none');
+
+                // Trigger animation based on priority
+                const animationClass = selectedPriority === 1 ? 'animating-to-none' : `animating-to-p${5 - selectedPriority}`;
+                taskItem.classList.add(animationClass);
+
+                // After animation completes, update priority classes
+                setTimeout(() => {
+                  taskItem.classList.remove('animating-to-p1', 'animating-to-p2', 'animating-to-p3', 'animating-to-none');
+                  taskItem.classList.remove('priority-1', 'priority-2', 'priority-3', 'priority-4');
+                  if (selectedPriority > 1) {
+                    taskItem.classList.add(`priority-${selectedPriority}`);
+                  }
+                }, 500); // Match animation duration (0.5s)
+              });
+
+              // Global ESC and Enter handlers for edit mode
+              const keyHandler = (e) => {
+                if (e.key === 'Escape') {
+                  e.preventDefault();
+                  cancelEdit();
+                } else if (e.key === 'Enter' && !e.shiftKey) {
+                  e.preventDefault();
+                  saveBtn.click();
+                }
+              };
+              document.addEventListener('keydown', keyHandler);
+
+              const cancelEdit = () => {
+                const beforeExitPositions = allTasks.map(task => task.getBoundingClientRect());
+                document.removeEventListener('keydown', keyHandler);
+                exitEditMode(widget, taskItem, editForm, beforeExitPositions, allTasks);
+              };
+
+              cancelBtn.addEventListener('click', cancelEdit);
+
+              saveBtn.addEventListener('click', async () => {
+                const newContent = contentInput.value.trim();
+                if (!newContent) return;
+
+                const currentToken = CookieManager.get('todoist_token');
+                if (!currentToken) {
+                  alert('API token not configured');
+                  return;
+                }
+
+                saveBtn.disabled = true;
+
+                const updateData = { content: newContent };
+                const selectedPriority = parseInt(prioritySelect.value);
+                updateData.priority = selectedPriority;
+
+                const dateValue = editCalendar.getValue();
+                if (dateValue) {
+                  updateData.due_date = dateValue;
+                } else {
+                  updateData.due_string = 'no date';
+                }
+
+                try {
+                  const response = await fetch(`/todoist-api/api/v1/tasks/${taskId}`, {
+                    method: 'POST',
+                    headers: { 'Authorization': `Bearer ${currentToken}`, 'Content-Type': 'application/json' },
+                    body: JSON.stringify(updateData)
+                  });
+
+                  if (response.ok) {
+                    const updatedTask = await response.json();
+                    TaskCacheManager.updateSingleTask(taskId, updatedTask);
+
+                    const beforeExitPositions = allTasks.map(task => task.getBoundingClientRect());
+                    document.removeEventListener('keydown', keyHandler);
+
+                    // Update task UI
+                    updateTaskUI(taskItem, updatedTask);
+
+                    // Exit edit mode
+                    taskContentDiv.style.alignItems = 'center';
+                    taskContentSpan.style.display = '';
+                    taskDueDateSpan.style.display = '';
+                    editForm.remove();
+                    setButtonVisibility(taskItem, true);
+                    widget.classList.remove('editing-mode');
+                    taskItem.classList.remove('editing', 'animating-to-p1', 'animating-to-p2', 'animating-to-p3', 'animating-to-none');
+                    taskItem.style.removeProperty('--current-border-color');
+
+                    // Reorder task based on updated priority and due date
+                    const taskList = widget.querySelector('.task-list');
+                    taskItem.remove();
+                    const insertBefore = findTaskInsertionPoint(taskList, updatedTask);
+                    
+                    if (insertBefore) {
+                      taskList.insertBefore(taskItem, insertBefore);
+                    } else {
+                      taskList.appendChild(taskItem);
+                    }
+
+                    applyFLIPAnimation(allTasks, beforeExitPositions);
+                  } else {
+                    alert('Failed to update task');
+                    saveBtn.disabled = false;
+                  }
+                } catch (error) {
+                  console.error('Error updating task:', error);
+                  alert('Error updating task');
+                  saveBtn.disabled = false;
+                }
+              });
+
+              taskContentSpan.style.display = 'none';
+              taskDueDateSpan.style.display = 'none';
+              target.style.display = 'none';
+              const deleteBtn = taskItem.querySelector('.task-delete-btn');
+              if (deleteBtn) deleteBtn.style.display = 'none';
+
+              taskContentDiv.appendChild(editForm);
+
+              applyFLIPAnimation(allTasks, beforePositions);
+            } else if (target.classList.contains('task-delete-btn')) {
+              const taskId = target.getAttribute('data-task-id');
+              const taskItem = target.closest('li');
+              const confirmUI = taskItem.querySelector('.task-delete-confirm[data-task-id="' + taskId + '"]');
+              target.style.display = 'none';
+              const editBtn = taskItem.querySelector('.task-edit-btn');
+              if (editBtn) editBtn.style.display = 'none';
+              confirmUI.classList.add('active');
+              widget.classList.add('delete-confirming');
+
+              // Add ESC key handler to cancel delete confirmation
+              const escapeHandler = (e) => {
+                if (e.key === 'Escape') {
+                  confirmUI.classList.remove('active');
+                  setButtonVisibility(taskItem, true);
+                  widget.classList.remove('delete-confirming');
+                  document.removeEventListener('keydown', escapeHandler);
+                  delete confirmUI._escapeHandler;
+                }
+              };
+              confirmUI._escapeHandler = escapeHandler;
+              document.addEventListener('keydown', escapeHandler);
+            } else if (target.classList.contains('task-confirm-cancel')) {
+              const confirmUI = target.closest('.task-delete-confirm');
+              const taskItem = target.closest('li');
+              confirmUI.classList.remove('active');
+              setButtonVisibility(taskItem, true);
+              widget.classList.remove('delete-confirming');
+              if (confirmUI._escapeHandler) {
+                document.removeEventListener('keydown', confirmUI._escapeHandler);
+                delete confirmUI._escapeHandler;
+              }
+            } else if (target.classList.contains('task-confirm-yes')) {
+              const confirmUI = target.closest('.task-delete-confirm');
+              const taskId = confirmUI.getAttribute('data-task-id');
+              const taskItem = target.closest('li');
+              
+              // Remove ESC key handler if it exists
+              if (confirmUI._escapeHandler) {
+                document.removeEventListener('keydown', confirmUI._escapeHandler);
+                delete confirmUI._escapeHandler;
+              }
+              
+              widget.classList.remove('delete-confirming');
+              
+              const currentToken = CookieManager.get('todoist_token');
+              if (!currentToken) {
+                alert('API token not configured');
+                return;
+              }
+              target.disabled = true;
+              try {
+                const response = await fetch(`/todoist-api/api/v1/tasks/${taskId}`, {
+                  method: 'DELETE',
+                  headers: { 'Authorization': `Bearer ${currentToken}` }
+                });
+                if (response.ok) {
+                  // Update cache - remove deleted task
+                  TaskCacheManager.removeSingleTask(taskId);
+
+                  // FLIP animation: Capture positions before delete
+                  const taskList = widget.querySelector('.task-list');
+                  const allTasks = Array.from(taskList.children);
+
+                  taskItem.style.opacity = '0.5';
+                  setTimeout(() => {
+                    const beforePositions = allTasks.map(task => task.getBoundingClientRect());
+                    taskItem.remove();
+                    applyFLIPAnimation(Array.from(taskList.children), beforePositions.filter((_, i) => allTasks[i] !== taskItem));
+                  }, 300);
+                } else {
+                  alert('Failed to delete task');
+                  target.disabled = false;
+                }
+              } catch (error) {
+                console.error('Error deleting task:', error);
+                alert('Error deleting task');
+                target.disabled = false;
+              }
+            }
+          });
+        });
+      }
+
+      function setupObserver() {
+        initTodoist();
+        const observer = new MutationObserver((mutations) => {
+          // Only re-initialize if a Todoist widget container was actually added
+          const hasNewTodoistWidget = mutations.some(mutation => 
+            Array.from(mutation.addedNodes).some(node => 
+              node.nodeType === 1 && (
+                node.matches?.('[data-todoist-container]') ||
+                node.querySelector?.('[data-todoist-container]')
+              )
+            )
+          );
+          if (hasNewTodoistWidget) {
+            initTodoist();
+          }
+        });
+        observer.observe(document.body, { childList: true, subtree: true });
+      }
+
+      if (document.readyState === 'loading') {
+        document.addEventListener('DOMContentLoaded', setupObserver);
+      } else {
+        setupObserver();
+      }
+    })();
+    </script>
